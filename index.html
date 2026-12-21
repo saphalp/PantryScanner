@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Pantry scanner</title>
+<style>
+:root{--bg:#eef3ef;--card:#fff;--ink:#16261f;--line:#b9c8bf;--go:#17663f;--bad:#a82c20;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#101a15;--card:#1a2821;--ink:#e8f1eb;--line:#3b5045;--go:#2f8a5b;--bad:#ff8a7c;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:28rem;padding:1rem 1rem calc(1rem + env(safe-area-inset-bottom));background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+h1{font-size:1.4rem;margin:.2rem 0 1rem}
+label{display:block;margin-top:.7rem;font-size:.9rem}
+input,select,button{width:100%;font:inherit;padding:.7rem;border:1px solid var(--line);border-radius:.4rem;background:var(--card);color:var(--ink)}
+button{background:var(--go);border-color:var(--go);color:#fff;font-weight:600;margin-top:.8rem}
+button:disabled{opacity:.5}
+.row{display:flex;gap:.6rem}.row>*{flex:1;min-width:0}
+#reader{margin-top:.8rem}
+#status{min-height:1.5rem;font-weight:600}
+.bad{color:var(--bad)}
+details{margin-top:1.5rem}
+li{margin:.3rem 0}
+</style>
+</head>
+<body>
+<h1>Pantry scanner</h1>
+<select id="action" aria-label="Action"><option value="add">Add to pantry</option><option value="remove">Use up some</option><option value="set">Set amount left</option></select>
+<button id="scan">Scan barcode</button>
+<div id="reader"></div>
+<label>Barcode<input id="barcode" inputmode="numeric"></label>
+<label>Name<input id="name"></label>
+<div class="row">
+<label>Grams<input id="qty" type="number" inputmode="decimal" min="0" value="100"></label>
+<label>Location<select id="location"><option>pantry</option><option>fridge</option><option>freezer</option></select></label>
+</div>
+<div class="row">
+<label>Category<select id="category"><option>pantry</option><option>protein</option><option>produce</option><option>dairy</option><option>grains</option><option>frozen</option><option>spices</option></select></label>
+<label>Expires<input id="expires" type="date"></label>
+</div>
+<button id="send">Save</button>
+<p id="status" role="status"></p>
+<ul id="log"></ul>
+<details id="settings"><summary>Connection settings</summary>
+<label>Function URL<input id="url" type="url" placeholder="https://PROJECT.supabase.co/functions/v1/ingest-pantry"></label>
+<label>Ingest secret<input id="secret" type="password"></label>
+</details>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : ''; };
+for (const k of ['url','secret']) {
+  try { $(k).value = localStorage.getItem('pantry_' + k) || ''; } catch {}
+  $(k).onchange = () => { try { localStorage.setItem('pantry_' + k, $(k).value.trim()); } catch {} };
+}
+if (!$('url').value || !$('secret').value) $('settings').open = true;
+
+let scanner, scanning = false;
+async function stop() {
+  if (scanning) { scanning = false; await scanner.stop(); scanner.clear(); }
+  $('scan').textContent = 'Scan barcode';
+}
+$('scan').onclick = async () => {
+  if (scanning) return stop();
+  $('scan').disabled = true;
+  try {
+    const F = Html5QrcodeSupportedFormats;
+    scanner = scanner || new Html5Qrcode('reader', { formatsToSupport: [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E] });
+    await scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 260, height: 140 } }, async code => {
+      if (!scanning) return;
+      await stop();
+      navigator.vibrate?.(80);
+      $('barcode').value = code;
+      lookup();
+    });
+    scanning = true;
+    $('scan').textContent = 'Stop camera';
+  } catch (e) { say('Camera did not start. Use HTTPS and allow camera access. ' + e, true); }
+  $('scan').disabled = false;
+};
+
+// UPC-A (12 digits) is stored as 13 digits so one product always matches
+const normalize = c => c.trim().length === 12 ? '0' + c.trim() : c.trim();
+let latest = 0;
+async function lookup() {
+  const code = normalize($('barcode').value), id = ++latest;
+  $('barcode').value = code;
+  $('name').value = ''; $('qty').value = 100; $('expires').value = '';
+  if (!code) return;
+  say('Looking up product…');
+  try {
+    const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json?fields=product_name,brands,product_quantity`);
+    const p = (await r.json()).product;
+    if (id !== latest) return;
+    if (!p?.product_name) return say('Product not found. Type a name, then save.');
+    $('name').value = [p.brands?.split(',')[0], p.product_name].filter(Boolean).join(' ');
+    if (+p.product_quantity) $('qty').value = +p.product_quantity;
+    say('Check the details, then save.');
+  } catch { if (id === latest) say('Lookup failed. Type a name, then save.', true); }
+}
+$('barcode').onchange = lookup;
+
+$('send').onclick = async () => {
+  const barcode = normalize($('barcode').value), url = $('url').value.trim(), secret = $('secret').value.trim();
+  if (!url || !secret) { $('settings').open = true; return say('Enter the function URL and secret below.', true); }
+  if (!barcode || $('qty').value === '') return say('Enter a barcode and grams.', true);
+  const body = { barcode, action: $('action').value, quantity_g: +$('qty').value, location: $('location').value, category: $('category').value };
+  if ($('name').value.trim()) body.name = $('name').value.trim();
+  if ($('expires').value) body.expires_on = $('expires').value;
+  $('send').disabled = true;
+  say('Saving…');
+  try {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-ingest-secret': secret }, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || d.message || 'HTTP ' + r.status);
+    const li = document.createElement('li');
+    li.textContent = `${d.action}: ${d.ingredient}, ${d.action === 'add' ? '' : 'now '}${d.quantity_g} g`;
+    $('log').prepend(li);
+    latest++;
+    $('barcode').value = $('name').value = $('expires').value = '';
+    say('Saved.');
+  } catch (e) { say('Not saved: ' + e.message, true); }
+  $('send').disabled = false;
+};
+</script>
+</body>
+</html>
