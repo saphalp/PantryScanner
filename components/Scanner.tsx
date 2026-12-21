@@ -1,12 +1,44 @@
 "use client";
 
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
-import { BrowserMultiFormatOneDReader, type IScannerControls } from "@zxing/browser";
+import { BrowserMultiFormatOneDReader } from "@zxing/browser";
 import { BarcodeFormat, DecodeHintType } from "@zxing/library";
 import { normalizeBarcode } from "@/lib/barcode";
 
 /** How long the last item must be out of view before it can be scanned again. */
 const SAME_ITEM_GAP_MS = 2000;
+/** Pause between two decode attempts, so that the page stays responsive. */
+const DECODE_PAUSE_MS = 80;
+
+const reader = new BrowserMultiFormatOneDReader(
+  new Map<DecodeHintType, unknown>([
+    [
+      DecodeHintType.POSSIBLE_FORMATS,
+      [BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A, BarcodeFormat.UPC_E],
+    ],
+    // Not TRY_HARDER: it rotates the frame with library code that always throws (0.2.1).
+  ]),
+);
+
+/** The barcode in the current frame, or null. `sideways` turns the frame by 90 degrees first. */
+function readFrame(video: HTMLVideoElement, canvas: HTMLCanvasElement, sideways: boolean): string | null {
+  const { videoWidth: width, videoHeight: height } = video;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!width || !height || !context) return null;
+  // Setting the size also clears the canvas and any earlier rotation.
+  canvas.width = sideways ? height : width;
+  canvas.height = sideways ? width : height;
+  if (sideways) {
+    context.translate(height, 0);
+    context.rotate(Math.PI / 2);
+  }
+  context.drawImage(video, 0, 0);
+  try {
+    return normalizeBarcode(reader.decodeFromCanvas(canvas).getText());
+  } catch {
+    return null; // most frames have no readable barcode, and ZXing reports that by throwing
+  }
+}
 
 interface ScannerProps {
   on: boolean;
@@ -60,13 +92,14 @@ function Camera({ lastCode, onCode }: Pick<ScannerProps, "lastCode" | "onCode">)
     if (!video) return;
     let stopped = false;
     let stream: MediaStream | undefined;
-    let controls: IScannerControls | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
     function stop() {
       stopped = true;
-      controls?.stop();
+      clearTimeout(timer);
       stream?.getTracks().forEach((track) => track.stop());
-      if (video) video.srcObject = null;
+      // Only our own stream: a newer run may already be using the same element.
+      if (video && stream && video.srcObject === stream) video.srcObject = null;
     }
 
     function fail(message: string) {
@@ -104,22 +137,26 @@ function Camera({ lastCode, onCode }: Pick<ScannerProps, "lastCode" | "onCode">)
         if (stopped) return stop(); // unmounted while the permission prompt was open
         stream.getVideoTracks()[0]?.addEventListener("ended", () => fail("The camera was interrupted."));
 
-        const hints = new Map<DecodeHintType, unknown>([
-          [
-            DecodeHintType.POSSIBLE_FORMATS,
-            [BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A, BarcodeFormat.UPC_E],
-          ],
-          [DecodeHintType.TRY_HARDER, true],
-        ]);
-        const reader = new BrowserMultiFormatOneDReader(hints, {
-          delayBetweenScanAttempts: 80,
-          delayBetweenScanSuccess: 80,
-        });
-        controls = await reader.decodeFromStream(stream, preview, (result) => {
-          if (result) onRead(normalizeBarcode(result.getText()));
-        });
-        if (stopped) return stop();
+        preview.srcObject = stream;
+        try {
+          await preview.play();
+        } catch {
+          return fail("The camera picture did not start.");
+        }
+        if (stopped) return;
         setStatus("on");
+
+        // Our own loop, not ZXing's: that one turns the camera off, without saying so, on any
+        // decode error it does not expect.
+        const canvas = document.createElement("canvas");
+        let sideways = false;
+        const scan = () => {
+          const code = readFrame(preview, canvas, sideways);
+          sideways = !sideways;
+          if (code) onRead(code);
+          if (!stopped) timer = setTimeout(scan, DECODE_PAUSE_MS);
+        };
+        scan();
       } catch (cause) {
         fail(describeError(cause));
       }

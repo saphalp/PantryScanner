@@ -10,3 +10,5 @@ next-env.d.ts
 .env*.local
 # local HTTPS certificates made by `next dev --experimental-https`
 certificates/
+# the same file without the leading dot
+env.local
